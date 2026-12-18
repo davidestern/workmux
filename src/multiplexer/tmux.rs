@@ -134,10 +134,43 @@ fn live_pane_records(output: &str) -> Vec<&str> {
 }
 
 fn parse_live_pane_snapshot_lossy(output: &str) -> HashMap<String, LivePaneInfo> {
-    live_pane_records(output)
+    let mut panes: HashMap<String, LivePaneInfo> = HashMap::new();
+    for (pane_id, info) in live_pane_records(output)
         .into_iter()
         .filter_map(parse_live_pane_line)
-        .collect()
+    {
+        match panes.get_mut(&pane_id) {
+            Some(existing) if same_pane(existing, &info) => keep_oldest_session(existing, info),
+            _ => {
+                panes.insert(pane_id, info);
+            }
+        }
+    }
+    panes
+}
+
+/// Grouped sessions and linked windows list a shared pane once per session.
+fn same_pane(a: &LivePaneInfo, b: &LivePaneInfo) -> bool {
+    a.pid == b.pid
+        && a.current_command == b.current_command
+        && a.working_dir == b.working_dir
+        && a.title == b.title
+        && a.window == b.window
+        && a.window_id == b.window_id
+}
+
+fn session_number(info: &LivePaneInfo) -> Option<u64> {
+    info.session_id.as_deref()?.strip_prefix('$')?.parse().ok()
+}
+
+/// The oldest session of a group is the one the others were created from.
+fn keep_oldest_session(existing: &mut LivePaneInfo, candidate: LivePaneInfo) {
+    if let (Some(candidate_number), Some(existing_number)) =
+        (session_number(&candidate), session_number(existing))
+        && candidate_number < existing_number
+    {
+        *existing = candidate;
+    }
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -297,8 +330,12 @@ fn parse_live_pane_snapshot(output: &str) -> Result<HashMap<String, LivePaneInfo
     let mut panes = HashMap::new();
     for line in live_pane_records(output) {
         let (pane_id, info) = parse_live_pane_line_strict(line)?;
-        if panes.insert(pane_id.clone(), info).is_some() {
-            return Err(anyhow!("tmux returned duplicate pane ID: {pane_id}"));
+        match panes.get_mut(&pane_id) {
+            None => {
+                panes.insert(pane_id, info);
+            }
+            Some(existing) if same_pane(existing, &info) => keep_oldest_session(existing, info),
+            Some(_) => return Err(anyhow!("tmux returned duplicate pane ID: {pane_id}")),
         }
     }
     Ok(panes)
@@ -1966,6 +2003,43 @@ mod tests {
 
         assert_eq!(panes.len(), 1);
         assert!(panes.contains_key("%7"));
+    }
+
+    #[test]
+    fn live_pane_snapshot_keeps_oldest_session_of_a_group() {
+        let original = "%7\t12345\tnode\t/repo\tWorking\tmain\twork\t$1\t@2\t4";
+        let view = "%7\t12345\tnode\t/repo\tWorking\tmain-view\twork\t$9\t@2\t4";
+
+        for output in [format!("{original}\n{view}"), format!("{view}\n{original}")] {
+            let strict = parse_live_pane_snapshot(&output).unwrap();
+            let lossy = parse_live_pane_snapshot_lossy(&output);
+
+            assert_eq!(strict.len(), 1);
+            assert_eq!(strict["%7"].session.as_deref(), Some("main"));
+            assert_eq!(strict["%7"].session_id.as_deref(), Some("$1"));
+            assert_eq!(lossy["%7"].session.as_deref(), Some("main"));
+        }
+    }
+
+    #[test]
+    fn live_pane_snapshot_keeps_oldest_session_of_a_linked_window() {
+        let output = "%7\t12345\tnode\t/repo\tWorking\tother\twork\t$3\t@2\t1\n%7\t12345\tnode\t/repo\tWorking\tmain\twork\t$1\t@2\t4";
+
+        let panes = parse_live_pane_snapshot(output).unwrap();
+
+        assert_eq!(panes["%7"].session.as_deref(), Some("main"));
+        assert_eq!(panes["%7"].window_index, Some(4));
+    }
+
+    #[test]
+    fn live_pane_snapshot_rejects_conflicting_duplicates() {
+        let output = format!(
+            "{LIVE_PANE_LINE}\n%7\t54321\tnode\t/repo\tWorking\tmain-view\twork\t$9\t@2\t4"
+        );
+
+        let error = parse_live_pane_snapshot(&output).unwrap_err();
+
+        assert!(error.to_string().contains("duplicate pane ID: %7"));
     }
 
     #[test]
